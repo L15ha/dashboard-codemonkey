@@ -35,7 +35,8 @@
 #    CM_SCHOOL_SHEET_ID / CM_SCHOOL_SHEET_GID  (optional) Google Sheet + tab that maps
 #                       CodeMonkey display names to schools; it must be viewable by link.
 #                       Only the two columns below are downloaded (never e-mails etc.).
-#    CM_SCHOOL_NAME_COL / CM_SCHOOL_COL  (optional) sheet columns, default D and J
+#    CM_SCHOOL_NAME_COL / CM_SCHOOL_COL  (optional) sheet column letters; default: found by the
+#                       row-1 headers "ชื่อ-นามสกุล" and "โรงเรียน"
 #    CM_SHEET_EVERY_MIN (optional) re-read the sheet at most every N minutes (default 5)
 #    CM_LICENSE_TOTAL   (optional) licenses in the program, shown as "x / total" (default 5000)
 #    CM_ACTIVE_HOURS    (optional) refetch learners who signed in this many hours ago or less, every run (default 2, 0 = off)
@@ -71,8 +72,8 @@ HIDDEN_FILE = os.environ.get("CM_HIDDEN_FILE", "/etc/codemonkey/hidden-names.txt
 ROSTER_FILE = os.environ.get("CM_ROSTER_FILE", "/etc/codemonkey/roster.csv")
 SHEET_ID = os.environ.get("CM_SCHOOL_SHEET_ID", "").strip()
 SHEET_GID = os.environ.get("CM_SCHOOL_SHEET_GID", "0").strip()
-SHEET_NAME_COL = os.environ.get("CM_SCHOOL_NAME_COL", "D").strip()
-SHEET_SCHOOL_COL = os.environ.get("CM_SCHOOL_COL", "J").strip()
+SHEET_NAME_COL = os.environ.get("CM_SCHOOL_NAME_COL", "").strip()   # empty = find by header
+SHEET_SCHOOL_COL = os.environ.get("CM_SCHOOL_COL", "").strip()
 SHEET_CACHE = os.path.join(os.path.dirname(STATE_FILE), "school-map.json")
 SHEET_EVERY_MIN = float(os.environ.get("CM_SHEET_EVERY_MIN", "5") or 0)
 # Labels the project team uses in the sheet's school column besides real school names.
@@ -252,28 +253,65 @@ def sheet_column(col, last_row):
         return [(r[0] if r else "") for r in csv.reader(resp.read().decode("utf-8").splitlines())]
 
 
+def col_letter(i):
+    s = ""
+    i += 1
+    while i:
+        i, r = divmod(i - 1, 26)
+        s = chr(65 + r) + s
+    return s
+
+
+def sheet_columns():
+    """(name column, school column) letters. Explicit CM_SCHOOL_NAME_COL / CM_SCHOOL_COL win;
+    otherwise they are found by header text in row 1, so the team can move columns around."""
+    if SHEET_NAME_COL and SHEET_SCHOOL_COL:
+        return SHEET_NAME_COL, SHEET_SCHOOL_COL
+    url = "https://docs.google.com/spreadsheets/d/%s/export?format=csv&gid=%s&range=A1:AZ1" % (
+        urllib.parse.quote(SHEET_ID), urllib.parse.quote(SHEET_GID))
+    with urllib.request.urlopen(url, timeout=60) as resp:
+        if "text/csv" not in resp.headers.get("Content-Type", ""):
+            raise ValueError("sheet is not viewable by link (got %s)" % resp.headers.get("Content-Type"))
+        header = next(csv.reader(resp.read().decode("utf-8").splitlines()), [])
+    flat = [re.sub(r"[\s\-_]", "", h) for h in header]
+    name = next((i for i, h in enumerate(flat) if h.startswith("ชื่อนามสกุล")), None)
+    school = next((i for i, h in enumerate(flat) if h == "โรงเรียน"), None)
+    if school is None:
+        school = next((i for i, h in enumerate(flat) if h.startswith("โรงเรียน")), None)
+    if name is None or school is None:
+        raise ValueError("no 'ชื่อ-นามสกุล' / 'โรงเรียน' header in row 1 (got %s)" % header)
+    return SHEET_NAME_COL or col_letter(name), SHEET_SCHOOL_COL or col_letter(school)
+
+
 def load_sheet_map():
     """-> {display name: [school labels]} from the project sheet; falls back to the last good copy."""
     if not SHEET_ID:
         return {}
-    try:  # the sync runs every minute; the team edits the sheet by hand, so re-read it every few minutes
-        if time.time() - os.path.getmtime(SHEET_CACHE) < SHEET_EVERY_MIN * 60:
-            return load_json(SHEET_CACHE, {})
+    last_good = load_json(SHEET_CACHE, {})
+    try:  # the team edits the sheet by hand, so re-reading it every few minutes is plenty
+        if last_good and time.time() - os.path.getmtime(SHEET_CACHE) < SHEET_EVERY_MIN * 60:
+            return last_good
     except OSError:
         pass
     try:
-        names = sheet_column(SHEET_NAME_COL, 100000)  # trailing empty rows are trimmed by Google
-        schools = sheet_column(SHEET_SCHOOL_COL, len(names))  # the school column has ~50k formula rows: stop at the last name
+        name_col, school_col = sheet_columns()
+        names = sheet_column(name_col, 100000)  # trailing empty rows are trimmed by Google
+        schools = sheet_column(school_col, len(names))  # the school column has ~50k formula rows: stop at the last name
         mapping = {}
         for name, school in list(zip(names, schools))[1:]:  # row 1 = headers
             name, school = norm_name(name), norm_name(school)
             if name and school and school not in mapping.setdefault(name, []):
                 mapping[name].append(school)
+        mapping = {n: s for n, s in mapping.items() if s}
+        # A rearranged or half-edited sheet must not wipe every school off the dashboard.
+        if len(mapping) < 0.5 * len(last_good):
+            raise ValueError("only %d names with a school (last good copy has %d; columns %s/%s)"
+                             % (len(mapping), len(last_good), name_col, school_col))
         write_atomic(SHEET_CACHE, mapping)
         return mapping
     except Exception as e:
         print("warning: school sheet not read (%s) - using last good copy" % e)
-        return load_json(SHEET_CACHE, {})
+        return last_good
 
 
 def school_for(user, labels):
